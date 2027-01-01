@@ -259,3 +259,101 @@ class TestDSIndex:
                                            trimmed_scores[row, :row_len],
                                            rtol=1e-3,
                                            atol=1e-3)
+
+    def test_fp8_index_strided_views_and_metadata_bounds(self, num_heads, head_dim, block_size, device):
+        """Strided tensor/metadata views and out-of-range block/seqlen metadata must not crash."""
+        from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
+
+        q_seqlens = (5, 3)
+        k_seqlens_host = (64, 64)
+        batch_size = len(q_seqlens)
+        total_q = sum(q_seqlens)
+        max_num_blocks = 1
+
+        _, q, q_s = _make_A(total_q * num_heads, head_dim, head_dim,
+                            out_dtype=torch.float8_e4m3fn, device=device)
+        q = q.view(total_q, num_heads, head_dim)
+        q_s = q_s.view(total_q, num_heads)
+        _, k_cache, k_s_cache = _make_A(batch_size * max_num_blocks * block_size,
+                                        head_dim,
+                                        head_dim,
+                                        out_dtype=torch.float8_e4m3fn,
+                                        device=device)
+        k_cache = k_cache.view(batch_size * max_num_blocks, block_size, head_dim)
+        k_s_cache = k_s_cache.view(batch_size * max_num_blocks, block_size)
+        cu_seqlen_q = torch.tensor([0, 5, 8], dtype=torch.int32, device=device)
+        k_seqlens = torch.tensor(k_seqlens_host, dtype=torch.int32, device=device)
+        block_offset = torch.tensor([[0], [1]], dtype=torch.int32, device=device)
+
+        ref = fp8_index(q, q_s, k_cache, k_s_cache, cu_seqlen_q, k_seqlens, block_offset, max_q_seqlen=5)
+
+        def _interleave_dim0(t):
+            out = torch.empty((t.size(0) * 2, *t.shape[1:]), dtype=t.dtype, device=t.device)
+            out[::2] = t
+            return out[::2]
+
+        q_last_strided = torch.empty((total_q, num_heads, head_dim * 2), dtype=q.dtype, device=device)
+        q_last_strided[:, :, ::2] = q
+        got = fp8_index(
+            q_last_strided[:, :, ::2],
+            _interleave_dim0(q_s),
+            _interleave_dim0(k_cache),
+            _interleave_dim0(k_s_cache),
+            _interleave_dim0(cu_seqlen_q),
+            _interleave_dim0(k_seqlens),
+            _interleave_dim0(block_offset),
+            max_q_seqlen=5,
+        )
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+        # Out-of-range block offset is safely masked to zero score instead of IMA.
+        bad_boff = torch.tensor([[999], [-1]], dtype=torch.int32, device=device)
+        masked_scores = fp8_index(q, q_s, k_cache, k_s_cache, cu_seqlen_q, k_seqlens, bad_boff, max_q_seqlen=5)
+        assert torch.all(masked_scores == 0)
+
+
+def test_fp8_index_host_contract_validation():
+    """Host-side extent, rank, dtype, and empty-batch contracts hold without SM90 launch."""
+    from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
+
+    q = torch.zeros((4, 16, 32), dtype=torch.uint8)
+    q_s = torch.zeros((4, 16), dtype=torch.float32)
+    k_cache = torch.zeros((2, 16, 32), dtype=torch.uint8)
+    k_s_cache = torch.zeros((2, 16), dtype=torch.float32)
+    cu_seqlen_q = torch.tensor([0, 2, 4], dtype=torch.int32)
+    k_seqlens = torch.tensor([16, 16], dtype=torch.int32)
+    block_offset = torch.tensor([[0], [1]], dtype=torch.int32)
+
+    # Halved cu_seqlen_q (length < batch_size + 1)
+    with pytest.raises(ValueError, match='cu_seqlen_q'):
+        fp8_index(q, q_s, k_cache, k_s_cache, cu_seqlen_q[:2], k_seqlens, block_offset)
+
+    # Halved q_s
+    with pytest.raises(ValueError, match='q_s shape'):
+        fp8_index(q, q_s[:2], k_cache, k_s_cache, cu_seqlen_q, k_seqlens, block_offset)
+
+    # Halved k_s_cache
+    with pytest.raises(ValueError, match='k_s_cache shape'):
+        fp8_index(q, q_s, k_cache, k_s_cache[:1], cu_seqlen_q, k_seqlens, block_offset)
+
+    # Halved block_offset dim 0
+    with pytest.raises(ValueError, match='block_offset'):
+        fp8_index(q, q_s, k_cache, k_s_cache, cu_seqlen_q, k_seqlens, block_offset[:1])
+
+    # Floating metadata dtype
+    with pytest.raises(ValueError, match='dtype'):
+        fp8_index(q, q_s, k_cache, k_s_cache, cu_seqlen_q.float(), k_seqlens, block_offset)
+
+    # Empty batch returns without ZeroDivisionError
+    empty_out, empty_lens = fp8_index(
+        q[:0],
+        q_s[:0],
+        k_cache,
+        k_s_cache,
+        torch.zeros((1, ), dtype=torch.int32),
+        torch.zeros((0, ), dtype=torch.int32),
+        block_offset[:0],
+        return_row_k_seqlens=True,
+    )
+    assert empty_out.shape == (0, 32)
+    assert empty_lens.shape == (0, )
